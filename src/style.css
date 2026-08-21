@@ -596,6 +596,9 @@ button {
   top: 24px;
   z-index: 10;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: calc(100% - 16px);
   gap: 3px;
   opacity: 0;
   transition: opacity 150ms ease;
@@ -722,6 +725,12 @@ button {
   padding: 25px;
 }
 
+/* When zoomed past fit, let the canvas overflow and scroll to pan it. */
+.large-preview.is-zoomed {
+  place-items: start center;
+  cursor: grab;
+}
+
 .large-preview canvas {
   background: white;
   box-shadow: 8px 10px 0 rgba(24,23,21,.12);
@@ -734,6 +743,20 @@ button {
   align-items: center;
   justify-content: center;
   gap: 8px;
+}
+
+.zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-label {
+  min-width: 44px;
+  text-align: center;
+  font-size: 11px;
+  letter-spacing: .04em;
+  color: var(--ink);
 }
 
 .toast {

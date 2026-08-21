@@ -37,11 +37,14 @@ PDFs are processed locally in the browser. No PDF upload endpoint is required an
 - Multi-select mode with lasso (rubber-band) selection
 - Multi-file upload: pick or drop several PDFs at once and merge them
 - Blank page detection with one-click removal
+- Duplicate page
+- Insert blank page
 - Delete pages
 - Rotate pages
 - Undo / redo
 - Add pages from other PDFs
-- Large page preview
+- Large page preview with zoom (100%–400%, wheel / shortcuts)
+- Export progress indicator for large documents
 - Keyboard shortcuts
 - Local-only processing
 - Editable export file name
@@ -111,9 +114,9 @@ npm test
 ```
 
 Node's built-in test runner covers the blank page detection maths in
-`src/blank.js`, the file-batch helpers in `src/files.js` and the export name
-rules in `src/filename.js`. Rendering and PDF export are not covered by
-automated tests.
+`src/blank.js`, the file-batch helpers in `src/files.js`, the export name
+rules in `src/filename.js`, and the page-mutation and zoom logic in `src/pages.js`.
+Rendering and PDF export are not covered by automated tests.
 
 ## Interaction bugfix
 The editor uses a central `render()` dispatcher so rotation, deletion,

@@ -5,6 +5,7 @@ import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import Sortable from 'sortablejs';
 import { BLANK_SAMPLE_WIDTH, isBlankPixelData, sampleRegion } from './blank.js';
 import { partitionPdfFiles, summariseLoad } from './files.js';
+import { clampZoom, duplicateAt, insertAfter, makeSizeKey } from './pages.js';
 import {
   MAX_NAME_LENGTH,
   deriveExportName,
@@ -28,6 +29,8 @@ const state = {
   history: [],
   future: [],
   previewIndex: null,
+  // Large-preview zoom level (1 == fit-to-screen). Reset each time it opens.
+  previewZoom: 1,
   isExporting: false,
   // Multi-select mode: click toggles selection and dragging draws a marquee.
   selectMode: false,
@@ -39,6 +42,13 @@ const state = {
   extraDocuments: new Map(),
   // Parsed PDF.js documents, keyed by sourceKey ('__original__' for the first file).
   pdfCache: new Map(),
+  // Inserted blank pages: sourceKey -> { width, height } in PDF points.
+  blankPages: new Map(),
+  // Generated single-page PDF bytes for blank pages, keyed by sourceKey.
+  blankBytesCache: new Map(),
+  // Rendered source dimensions per page, so an inserted blank can match its
+  // neighbour. Key is `${sourceKey}:${sourceIndex}`.
+  pageSizes: new Map(),
   // Whether the next file picked replaces the document or is appended to it.
   fileIntent: 'replace',
   sortable: null,
@@ -48,6 +58,14 @@ const state = {
 // Thumbnails and blank scans run a few pages at a time so a long document
 // does not queue hundreds of parallel PDF.js render tasks.
 const RENDER_CONCURRENCY = 4;
+
+// Fallback size (A4 portrait, in PDF points) for an inserted blank page when no
+// neighbouring page is available to copy dimensions from.
+const A4 = { width: 595.28, height: 841.89 };
+
+// Large-preview zoom bounds. 1 == fit-to-screen.
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 4;
 
 // Matches MAX_NAME_LENGTH in filename.js so the field cannot accept characters
 // that sanitizeFileName() would silently discard.
@@ -363,6 +381,8 @@ function pageCard(page, index, options = {}) {
       <div class="page-actions">
         <button data-action="rotate-left" title="Rotate left" aria-label="Rotate page left">↺</button>
         <button data-action="rotate-right" title="Rotate right" aria-label="Rotate page right">↻</button>
+        <button data-action="duplicate" title="Duplicate page" aria-label="Duplicate page">⎘</button>
+        <button data-action="insert-blank" title="Insert blank page after" aria-label="Insert blank page after this one">＋</button>
         <button data-action="delete" title="Remove page" aria-label="Remove page">×</button>
       </div>
     </article>
@@ -487,6 +507,14 @@ function bindEditorEvents() {
         }
         if (action === 'rotate-right') {
           rotatePages([id], 90);
+          return;
+        }
+        if (action === 'duplicate') {
+          duplicatePage(id);
+          return;
+        }
+        if (action === 'insert-blank') {
+          insertBlankAfter(id);
           return;
         }
         if (action === 'delete') {
@@ -827,6 +855,66 @@ function deletePages(ids) {
 }
 
 /**
+ * Inserts a copy of a page directly after it. The clone points at the same
+ * source page and keeps its rotation, so no PDF is re-parsed — export copies
+ * the same source page twice.
+ */
+function duplicatePage(id) {
+  const index = state.pages.findIndex((p) => p.id === id);
+  if (index === -1) return;
+  pushHistory();
+  state.pages = duplicateAt(state.pages, id, uid());
+  state.selected.clear();
+  state.selectionAnchor = null;
+  render();
+  showToast('Page duplicated. Undo with Ctrl/Cmd + Z.');
+}
+
+/**
+ * Inserts an empty page after `id`, matching that page's dimensions so it does
+ * not stand out in the document. Blank pages are marked `isSynthetic` and get
+ * their own generated single-page PDF as a source, reusing the same export and
+ * thumbnail paths as real pages.
+ */
+function insertBlankAfter(id) {
+  const index = state.pages.findIndex((p) => p.id === id);
+  if (index === -1) return;
+  pushHistory();
+
+  const size = state.pageSizes.get(makeSizeKey(state.pages[index])) || A4;
+  const sourceKey = `blank-${uid()}`;
+  state.blankPages.set(sourceKey, size);
+
+  state.pages = insertAfter(state.pages, id, {
+    id: uid(),
+    sourceIndex: 0,
+    rotation: 0,
+    sourceName: 'Blank page',
+    sourceKey,
+    isSynthetic: true,
+  });
+  state.selected.clear();
+  state.selectionAnchor = null;
+  render();
+  showToast('Blank page inserted. Undo with Ctrl/Cmd + Z.');
+}
+
+/**
+ * Builds (and caches) a one-page PDF for an inserted blank page, so it flows
+ * through getSourcePdf / export exactly like a real source document.
+ */
+async function getBlankPdfBytes(sourceKey) {
+  if (state.blankBytesCache.has(sourceKey)) return state.blankBytesCache.get(sourceKey);
+  const size = state.blankPages.get(sourceKey) || A4;
+  const doc = await PDFDocument.create();
+  doc.addPage([size.width, size.height]);
+  const bytes = await doc.save();
+  state.blankBytesCache.set(sourceKey, bytes);
+  return bytes;
+}
+
+
+/**
  * Loads one or more PDFs in a single pass.
  *
  * With intent 'replace' the first accepted PDF becomes the document and the
@@ -1007,7 +1095,9 @@ async function getSourcePdf(item) {
   const key = item.sourceKey || '__original__';
   if (state.pdfCache.has(key)) return state.pdfCache.get(key);
 
-  const bytes = key === '__original__' ? state.originalBytes : state.extraDocuments.get(key);
+  const bytes = item.isSynthetic
+    ? await getBlankPdfBytes(key)
+    : (key === '__original__' ? state.originalBytes : state.extraDocuments.get(key));
   if (!bytes) throw new Error(`Missing source bytes for ${key}`);
 
   const doc = await getDocument({ data: bytes.slice() }).promise;
@@ -1042,6 +1132,10 @@ async function renderVisibleThumbnails() {
       const page = await sourcePdf.getPage(item.sourceIndex + 1);
       const rotation = ((page.rotate || 0) + item.rotation + 360) % 360;
       const baseViewport = page.getViewport({ scale: 1, rotation });
+      // Remember the un-rotated source size so an inserted blank page can match
+      // the dimensions of the page it was inserted after.
+      const unrotated = page.getViewport({ scale: 1, rotation: 0 });
+      state.pageSizes.set(makeSizeKey(item), { width: unrotated.width, height: unrotated.height });
       const targetWidth = 260;
       const scale = targetWidth / baseViewport.width;
       const viewport = page.getViewport({ scale, rotation });
@@ -1167,6 +1261,12 @@ async function exportPdf() {
   button.disabled = true;
   button.textContent = 'Exporting…';
 
+  // Show per-page progress in the status bar so a large document does not look
+  // frozen. The bar is patched directly rather than via render().
+  const total = state.pages.length;
+  const status = document.querySelector('#statusRight');
+  const showProgress = total > 20;
+
   try {
     const output = await PDFDocument.create();
     const sources = new Map();
@@ -1174,20 +1274,30 @@ async function exportPdf() {
     const getSource = async (page) => {
       const key = page.sourceKey || '__original__';
       if (sources.has(key)) return sources.get(key);
-      const bytes = key === '__original__'
-        ? state.originalBytes
-        : state.extraDocuments.get(key);
+      const bytes = page.isSynthetic
+        ? await getBlankPdfBytes(key)
+        : (key === '__original__' ? state.originalBytes : state.extraDocuments.get(key));
       const doc = await PDFDocument.load(bytes);
       sources.set(key, doc);
       return doc;
     };
 
+    let done = 0;
     for (const page of state.pages) {
       const source = await getSource(page);
       const [copied] = await output.copyPages(source, [page.sourceIndex]);
       const originalRotation = copied.getRotation().angle || 0;
       copied.setRotation(degrees((originalRotation + page.rotation + 360) % 360));
       output.addPage(copied);
+
+      done += 1;
+      if (showProgress) {
+        const pct = Math.round((done / total) * 100);
+        button.textContent = `Exporting ${pct}%`;
+        if (status) status.textContent = `EXPORTING ${done}/${total}`;
+        // Yield so the browser can paint the progress on long documents.
+        if (done % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+      }
     }
 
     const bytes = await output.save();
@@ -1216,11 +1326,15 @@ async function exportPdf() {
     button.textContent = 'Export PDF ↗';
   } finally {
     state.isExporting = false;
+    updateStatus();
   }
 }
 
 async function openPreview(index) {
   if (index < 0) return;
+  // A page change (not a re-render of the same page) resets the zoom so a new
+  // page always opens fit-to-screen.
+  if (state.previewIndex !== index) state.previewZoom = 1;
   state.previewIndex = index;
   const page = state.pages[index];
 
@@ -1231,11 +1345,16 @@ async function openPreview(index) {
           <span class="eyebrow">PAGE ${pageLabel(index)} / ${String(state.pages.length).padStart(2, '0')}</span>
           <button class="icon-button" id="closePreview" aria-label="Close preview">×</button>
         </div>
-        <div class="large-preview">
+        <div class="large-preview" id="largePreviewViewport">
           <canvas id="largeCanvas"></canvas>
         </div>
         <div class="preview-controls">
           <button class="tool-button" id="prevPreview">← Previous</button>
+          <div class="zoom-controls">
+            <button class="tool-button" id="zoomOut" aria-label="Zoom out">−</button>
+            <span id="zoomLabel" class="zoom-label">100%</span>
+            <button class="tool-button" id="zoomIn" aria-label="Zoom in">＋</button>
+          </div>
           <button class="tool-button" id="rotatePreview">Rotate ↻</button>
           <button class="tool-button" id="nextPreview">Next →</button>
         </div>
@@ -1257,8 +1376,41 @@ async function openPreview(index) {
     rotatePages([page.id], 90);
     openPreview(state.previewIndex);
   };
+  document.querySelector('#zoomIn').onclick = () => setPreviewZoom(state.previewZoom + 0.5);
+  document.querySelector('#zoomOut').onclick = () => setPreviewZoom(state.previewZoom - 0.5);
+
+  // Ctrl/Cmd + wheel and pinch-style trackpad gestures zoom the page.
+  const viewportEl = document.querySelector('#largePreviewViewport');
+  viewportEl.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    setPreviewZoom(state.previewZoom + (e.deltaY < 0 ? 0.25 : -0.25));
+  }, { passive: false });
 
   await renderLargePreview(page);
+  updateZoomUI();
+}
+
+/** Clamps and applies a new zoom level, then re-renders the current page. */
+function setPreviewZoom(next) {
+  const clamped = clampZoom(next, MIN_ZOOM, MAX_ZOOM);
+  if (clamped === state.previewZoom) return;
+  state.previewZoom = clamped;
+  const page = state.pages[state.previewIndex];
+  if (page) renderLargePreview(page);
+  updateZoomUI();
+}
+
+function updateZoomUI() {
+  const label = document.querySelector('#zoomLabel');
+  if (label) label.textContent = `${Math.round(state.previewZoom * 100)}%`;
+  const zoomIn = document.querySelector('#zoomIn');
+  const zoomOut = document.querySelector('#zoomOut');
+  if (zoomIn) zoomIn.disabled = state.previewZoom >= MAX_ZOOM;
+  if (zoomOut) zoomOut.disabled = state.previewZoom <= MIN_ZOOM;
+  const viewport = document.querySelector('#largePreviewViewport');
+  // Above fit-to-screen the canvas can overflow, so allow scrolling to pan.
+  if (viewport) viewport.classList.toggle('is-zoomed', state.previewZoom > 1);
 }
 
 async function renderLargePreview(item) {
@@ -1275,7 +1427,9 @@ async function renderLargePreview(item) {
   const widthFactor = isNarrow ? 0.9 : 0.62;
   const maxWidth = Math.min(window.innerWidth * widthFactor, 720);
   const maxHeight = window.innerHeight * (isNarrow ? 0.6 : 0.68);
-  const scale = Math.min(maxWidth / viewport.width, maxHeight / viewport.height);
+  // Fit-to-screen scale, then multiply by the user's zoom level.
+  const fitScale = Math.min(maxWidth / viewport.width, maxHeight / viewport.height);
+  const scale = fitScale * state.previewZoom;
   const finalViewport = page.getViewport({ scale, rotation });
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -1292,6 +1446,7 @@ async function renderLargePreview(item) {
 function closePreview() {
   document.querySelector('#modalRoot').innerHTML = '';
   state.previewIndex = null;
+  state.previewZoom = 1;
 }
 
 function updateStatus() {
@@ -1343,6 +1498,11 @@ function resetApp() {
   state.future = [];
   state.extraDocuments = new Map();
   state.pdfCache = new Map();
+  state.blankPages = new Map();
+  state.blankBytesCache = new Map();
+  state.pageSizes = new Map();
+  state.previewIndex = null;
+  state.previewZoom = 1;
   state.selectMode = false;
   state.isScanning = false;
   state.isLoading = false;
@@ -1419,6 +1579,35 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     deleteSelected();
     return;
+  }
+
+  // Preview-only shortcuts: arrows step pages, +/- and 0 control zoom.
+  if (state.previewIndex !== null) {
+    if (e.key === 'ArrowLeft' && state.previewIndex > 0) {
+      e.preventDefault();
+      openPreview(state.previewIndex - 1);
+      return;
+    }
+    if (e.key === 'ArrowRight' && state.previewIndex < state.pages.length - 1) {
+      e.preventDefault();
+      openPreview(state.previewIndex + 1);
+      return;
+    }
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      setPreviewZoom(state.previewZoom + 0.5);
+      return;
+    }
+    if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      setPreviewZoom(state.previewZoom - 0.5);
+      return;
+    }
+    if (e.key === '0') {
+      e.preventDefault();
+      setPreviewZoom(1);
+      return;
+    }
   }
 
   if (e.key === 'Escape') {
