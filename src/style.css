@@ -238,13 +238,6 @@ button {
   flex-wrap: wrap;
 }
 
-.document-title-row h2 {
-  font: normal 40px/1 var(--serif);
-  letter-spacing: -.025em;
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
 /* Editable export name. Styled as the document title, not as a form field, so
    the page board stays the visual focus. */
 .name-field {
@@ -782,7 +775,7 @@ button {
   .page-board { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 14px; }
   .document-head { align-items: flex-start; }
   .document-stats { display: none; }
-  .document-title-row h2 { font-size: 32px; }
+  .name-input { font-size: 32px; width: min(30ch, 100%); }
   .toolbar { overflow-x: auto; }
   .upload-copy h1 { font-size: 60px; }
   .statusbar { padding: 0 16px; }

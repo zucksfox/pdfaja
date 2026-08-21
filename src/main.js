@@ -931,6 +931,11 @@ function updateLoadingUI() {
   if (changeFile) changeFile.disabled = busy;
   if (blankScan) blankScan.disabled = busy || state.isScanning;
 
+  // Renaming mid-batch is harmless, but a disabled field matches the other
+  // controls and avoids a caret sitting in a form that is about to re-render.
+  const nameInput = document.querySelector('#exportNameInput');
+  if (nameInput) nameInput.disabled = busy;
+
   updateStatus();
 }
 

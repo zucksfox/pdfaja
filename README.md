@@ -44,6 +44,7 @@ PDFs are processed locally in the browser. No PDF upload endpoint is required an
 - Large page preview
 - Keyboard shortcuts
 - Local-only processing
+- Editable export file name
 - PDF export
 - Responsive desktop/mobile layout
 
@@ -61,6 +62,26 @@ The file picker and both drop targets accept multiple files:
   name; the rest of the batch still loads.
 - Each card shows its source file name once the workspace holds more than one
   PDF, and the document title gets a `+n` badge.
+
+## Naming the export
+
+The document title is an editable field. Whatever it holds becomes the download
+file name, so there is nothing to rename after exporting.
+
+- The name defaults to the source file plus `-organized`, and the suffix is not
+  stacked twice when an already-exported file is reopened.
+- `F2` focuses and selects the field. `Enter` commits, `Escape` reverts.
+- The `.pdf` extension is fixed and shown next to the field; typing `.pdf`
+  yourself does not produce `name.pdf.pdf`.
+- Characters that are illegal in file names (`/ \ : * ? " < > |`, control
+  characters) become hyphens, trailing dots and spaces are dropped, and Windows
+  device names such as `CON` get a `-pdf` suffix. The `exports as …` hint under
+  the field previews the final name while you type.
+- Clearing the field falls back to the name derived from the source PDF rather
+  than exporting an unnamed file.
+- Opening or replacing a document resets the name; appending PDFs keeps it.
+
+The rules live in `src/filename.js` and are covered by `npm test`.
 
 ## Selecting several pages
 
@@ -90,8 +111,9 @@ npm test
 ```
 
 Node's built-in test runner covers the blank page detection maths in
-`src/blank.js` and the file-batch helpers in `src/files.js`. Rendering and PDF
-export are not covered by automated tests.
+`src/blank.js`, the file-batch helpers in `src/files.js` and the export name
+rules in `src/filename.js`. Rendering and PDF export are not covered by
+automated tests.
 
 ## Interaction bugfix
 The editor uses a central `render()` dispatcher so rotation, deletion,

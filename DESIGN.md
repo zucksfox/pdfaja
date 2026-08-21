@@ -213,6 +213,10 @@ Generated download blobs are revoked after download.
 ## Changelog
 
 ### 2026-08-21
+- Export file name is editable in place. The document title is now an input
+  styled as display serif with a fixed monospaced `.pdf` suffix beside it — no
+  form chrome, only a hover/focus underline in Rule. The source file name moves
+  into the meta line, which previews the final download name.
 - Multi-file upload. The picker and both drop targets accept several PDFs; the
   source file name is shown under each card in monospace once the workspace is a
   merge, and the document title carries a `+n` count badge (4px radius, not a
