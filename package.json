@@ -1,0 +1,20 @@
+{
+  "name": "organize-pdf-pages",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.4.149",
+    "sortablejs": "^1.15.6"
+  },
+  "devDependencies": {
+    "vite": "^7.1.3"
+  }
+}
