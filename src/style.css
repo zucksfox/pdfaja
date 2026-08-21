@@ -675,6 +675,8 @@ button {
   justify-content: space-between;
   align-items: center;
   padding: 0 34px;
+  /* Clear the home indicator when the viewport extends under it. */
+  padding-bottom: env(safe-area-inset-bottom, 0);
   color: var(--muted);
   font: 400 9px/1 var(--mono);
   letter-spacing: .05em;
@@ -771,17 +773,80 @@ button {
   }
   .topbar-center { display: none; }
   .editor, .upload-page { width: calc(100% - 32px); }
-  .editor { padding-top: 36px; }
+  .editor { padding: 36px 0 96px; }
   .page-board { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 14px; }
   .document-head { align-items: flex-start; }
   .document-stats { display: none; }
   .name-input { font-size: 32px; width: min(30ch, 100%); }
-  .toolbar { overflow-x: auto; }
+  .name-field { max-width: 100%; }
+
+  /* The toolbar has more buttons than fit a phone width, so it scrolls
+     sideways with momentum instead of wrapping into an unpredictable height. */
+  .toolbar {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .toolbar::-webkit-scrollbar { display: none; }
+  .toolbar-group { flex: none; }
+  .tool-button { white-space: nowrap; }
+
+  .upload-page { text-align: center; justify-items: center; }
+  .lead { margin: 0 auto; }
   .upload-copy h1 { font-size: 60px; }
+  .privacy-note { text-align: center; }
+
   .statusbar { padding: 0 16px; }
   .statusbar > span:first-child { display: none; }
   .modal-backdrop { padding: 0; }
   .preview-modal { width: 100%; height: 100%; }
+  .preview-controls { gap: 4px; padding: 0 8px; }
+  .preview-controls .tool-button { padding: 0 12px; font-size: 12px; }
+}
+
+/* Narrow phones: single-hand reach and a tighter gutter. */
+@media (max-width: 460px) {
+  .editor, .upload-page { width: calc(100% - 24px); }
+  .page-board { gap: 22px 12px; }
+  .name-input { font-size: 28px; }
+  .upload-copy h1 { font-size: 48px; }
+  .drop-symbol { font-size: 48px; margin-bottom: 16px; }
+  .dropzone { min-height: 260px; }
+  .top-actions .button { padding: 0 12px; }
+}
+
+/* Touch devices have no hover, so controls that reveal on hover must be shown
+   permanently and given finger-sized tap targets. Covers phones and tablets. */
+@media (hover: none) and (pointer: coarse) {
+  .page-actions {
+    opacity: 1;
+    top: auto;
+    bottom: 8px;
+  }
+  .page-actions button {
+    width: 34px;
+    height: 34px;
+    font-size: 15px;
+  }
+  .select-toggle {
+    width: 30px;
+    height: 30px;
+    font-size: 14px;
+  }
+  /* No pointer to lift the card toward; keep it flat so nothing shifts on tap. */
+  .page-card:hover .page-preview {
+    transform: none;
+    box-shadow: none;
+  }
+  .tool-button {
+    min-width: 44px;
+    height: 52px;
+  }
+  .icon-button {
+    width: 40px;
+    height: 40px;
+  }
+  .preview-controls .tool-button { height: 52px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

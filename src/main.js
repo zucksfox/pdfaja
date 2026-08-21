@@ -1269,8 +1269,12 @@ async function renderLargePreview(item) {
   const page = await sourcePdf.getPage(item.sourceIndex + 1);
   const rotation = ((page.rotate || 0) + item.rotation + 360) % 360;
   const viewport = page.getViewport({ scale: 1, rotation });
-  const maxWidth = Math.min(window.innerWidth * 0.62, 720);
-  const maxHeight = window.innerHeight * 0.68;
+  // On a phone the modal is fullscreen, so use almost the whole width; on a
+  // desktop leave room for the surrounding paper and shadow.
+  const isNarrow = window.innerWidth <= 700;
+  const widthFactor = isNarrow ? 0.9 : 0.62;
+  const maxWidth = Math.min(window.innerWidth * widthFactor, 720);
+  const maxHeight = window.innerHeight * (isNarrow ? 0.6 : 0.68);
   const scale = Math.min(maxWidth / viewport.width, maxHeight / viewport.height);
   const finalViewport = page.getViewport({ scale, rotation });
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
