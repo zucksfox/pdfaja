@@ -114,8 +114,6 @@ function renderShell() {
         <div class="topbar-center">
         </div>
         <div class="top-actions">
-          <button class="icon-button" id="undoBtn" title="Undo (Ctrl/Cmd + Z)" aria-label="Undo">↶</button>
-          <button class="icon-button" id="redoBtn" title="Redo (Ctrl/Cmd + Shift + Z)" aria-label="Redo">↷</button>
           <button class="button button-dark" id="exportBtn" disabled>Export PDF ↗</button>
         </div>
       </header>
@@ -123,7 +121,7 @@ function renderShell() {
       <main id="main"></main>
 
       <footer class="statusbar" id="statusbar">
-        <span>Fahrur Ganteng</span>
+        <span>editpdfaja</span>
         <span id="statusRight"></span>
       </footer>
     </div>
@@ -1302,7 +1300,7 @@ function updateStatus() {
     return;
   }
   if (!state.file) {
-    status.textContent = 'LOCAL ONLY';
+    status.textContent = 'zucksfox';
     if (exportButton) exportButton.disabled = true;
     return;
   }
