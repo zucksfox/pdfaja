@@ -4,7 +4,7 @@ import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import Sortable from 'sortablejs';
 import { BLANK_SAMPLE_WIDTH, isBlankPixelData, sampleRegion } from './blank.js';
 import { isPasswordError, loadFailureMessage, partitionPdfFiles, summariseLoad } from './files.js';
-import { clampZoom, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from './pages.js';
+import { clampZoom, computeFitScale, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from './pages.js';
 import {
   MAX_NAME_LENGTH,
   deriveExportName,
@@ -33,6 +33,12 @@ const state = {
   // In-flight PDF.js render task for the large preview, so a rapid zoom or page
   // change can cancel it instead of racing on the same canvas.
   previewRenderTask: null,
+  // Watches the preview viewport so a rotation or address-bar resize re-fits the
+  // page. Created on first open, disconnected on close.
+  previewResizeObserver: null,
+  // Size of the viewport the visible preview was fitted to, so the observer can
+  // tell a real resize from the canvas change its own render caused.
+  previewBoxKey: '',
   isExporting: false,
   // Multi-select mode: click toggles selection and dragging draws a marquee.
   selectMode: false,
@@ -1627,6 +1633,27 @@ async function openPreview(index) {
 
   bindPinchZoom(viewportEl);
 
+  // The fit scale is measured from the container, so it has to be recomputed
+  // when the container changes size: rotating the phone, or the address bar
+  // collapsing and expanding, both resize the modal under a rendered page.
+  // ResizeObserver rather than window.resize because the modal can change height
+  // without the window doing so, and its first callback also covers the case
+  // where the initial render measured a not-yet-laid-out element.
+  if (!state.previewResizeObserver) {
+    state.previewResizeObserver = new ResizeObserver(() => {
+      const el = document.querySelector('#largePreviewViewport');
+      const current = state.pages[state.previewIndex];
+      if (!el || !current) return;
+      // Compared against the box the visible render was measured from, so the
+      // observer ignores both its own first callback and the canvas resize a
+      // re-render causes — otherwise it would feed on its own output.
+      if (previewBoxKey(el) === state.previewBoxKey) return;
+      renderLargePreview(current);
+    });
+  }
+  state.previewResizeObserver.disconnect();
+  state.previewResizeObserver.observe(viewportEl);
+
   await renderLargePreview(page);
   updateZoomUI();
 }
@@ -1708,22 +1735,28 @@ async function renderLargePreview(item) {
   const page = await sourcePdf.getPage(item.sourceIndex + 1);
   const rotation = ((page.rotate || 0) + item.rotation + 360) % 360;
   const viewport = page.getViewport({ scale: 1, rotation });
-  // On a phone the modal is fullscreen, so use almost the whole width; on a
-  // desktop leave room for the surrounding paper and shadow.
-  const isNarrow = window.innerWidth <= 700;
-  const widthFactor = isNarrow ? 0.9 : 0.62;
-  const maxWidth = Math.min(window.innerWidth * widthFactor, 720);
-  const maxHeight = window.innerHeight * (isNarrow ? 0.6 : 0.68);
-  // Fit-to-screen scale, then multiply by the user's zoom level.
-  const fitScale = Math.min(maxWidth / viewport.width, maxHeight / viewport.height);
-  const scale = fitScale * state.previewZoom;
+  // Fit against the viewport element's own content box. Measuring the container
+  // rather than a fraction of the window is what keeps a landscape or oversized
+  // page inside the modal on a phone: the element already accounts for the
+  // header, the control row, the safe-area inset and its own padding, none of
+  // which a window-based guess can see.
+  const box = previewContentBox();
+  // Recorded before the await-free part finishes so an observer callback fired by
+  // this render's own canvas resize sees the box it was measured from.
+  state.previewBoxKey = previewBoxKey(document.querySelector('#largePreviewViewport'));
+  const scale = computeFitScale(viewport, box) * state.previewZoom;
   const finalViewport = page.getViewport({ scale, rotation });
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
 
-  canvas.width = Math.floor(finalViewport.width * ratio);
-  canvas.height = Math.floor(finalViewport.height * ratio);
-  canvas.style.width = `${finalViewport.width}px`;
-  canvas.style.height = `${finalViewport.height}px`;
+  // Floored, not rounded: at 100% zoom the fit is exact, so rounding a
+  // fractional page size up by half a pixel is enough to overflow the container
+  // and produce a scrollbar on a page that is supposed to fit.
+  const cssWidth = Math.floor(finalViewport.width);
+  const cssHeight = Math.floor(finalViewport.height);
+  canvas.width = Math.floor(cssWidth * ratio);
+  canvas.height = Math.floor(cssHeight * ratio);
+  canvas.style.width = `${cssWidth}px`;
+  canvas.style.height = `${cssHeight}px`;
 
   const ctx = canvas.getContext('2d', { alpha: false });
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -1739,10 +1772,41 @@ async function renderLargePreview(item) {
   }
 }
 
+/** Identity of the preview viewport's current size, for change detection. */
+function previewBoxKey(el) {
+  return el ? `${el.clientWidth}x${el.clientHeight}` : '';
+}
+
+/**
+ * Space available to the preview page, in CSS px, inside the scroll viewport.
+ *
+ * `clientWidth/clientHeight` exclude the scrollbar but include padding, so the
+ * padding is subtracted from the computed style: at 100% zoom the page must fit
+ * without producing the scrollbars that would then shrink the box further.
+ *
+ * A tiny floor is kept on each axis for the frame after `innerHTML` when the
+ * element has not been laid out yet; the resize handler re-fits once it has.
+ */
+function previewContentBox() {
+  const el = document.querySelector('#largePreviewViewport');
+  if (!el) return { width: 320, height: 320 };
+  const style = getComputedStyle(el);
+  const horizontal = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  const vertical = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+  return {
+    width: Math.max(el.clientWidth - horizontal, 120),
+    height: Math.max(el.clientHeight - vertical, 120),
+  };
+}
+
 function closePreview() {
   document.querySelector('#modalRoot').innerHTML = '';
   state.previewRenderTask?.cancel();
   state.previewRenderTask = null;
+  // The observed element is about to be discarded; leaving it observed would
+  // fire a 0x0 callback and re-render into a detached canvas.
+  state.previewResizeObserver?.disconnect();
+  state.previewBoxKey = '';
   state.previewIndex = null;
   state.previewZoom = 1;
 }

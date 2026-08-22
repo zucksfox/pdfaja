@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clampZoom, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from '../src/pages.js';
+import { clampZoom, computeFitScale, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from '../src/pages.js';
 
 const page = (id, extra = {}) => ({ id, sourceIndex: 0, rotation: 0, sourceKey: null, ...extra });
 
@@ -87,4 +87,35 @@ test('pageFlags never flags an inserted page, even if also marked blank', () => 
     pageFlags(page('a', { isSynthetic: true, isBlank: true })),
     { inserted: true, flagged: false }
   );
+});
+
+test('computeFitScale limits a portrait page by the container height', () => {
+  // A4 portrait in a wide, short box: height is the binding constraint.
+  const scale = computeFitScale({ width: 595, height: 842 }, { width: 800, height: 421 });
+  assert.equal(scale, 421 / 842);
+});
+
+test('computeFitScale limits a landscape page by the container width', () => {
+  // This is the mobile overflow case: a wide page in a narrow phone viewport
+  // must be scaled down by width, not by height.
+  const scale = computeFitScale({ width: 842, height: 595 }, { width: 337, height: 600 });
+  assert.equal(scale, 337 / 842);
+  // The rendered width must not exceed the box, which is what overflowed before.
+  assert.ok(842 * scale <= 337);
+});
+
+test('computeFitScale scales a small page up to fill the container', () => {
+  // Fit means fit, in both directions: a business-card sized page should not sit
+  // tiny in the middle of a desktop modal.
+  assert.equal(computeFitScale({ width: 100, height: 100 }, { width: 400, height: 400 }), 4);
+});
+
+test('computeFitScale falls back to 1 for a container with no measured size', () => {
+  // Happens on the frame before first layout; rendering at natural size is
+  // recoverable, NaN or 0 sizing the canvas is not.
+  assert.equal(computeFitScale({ width: 595, height: 842 }, { width: 0, height: 0 }), 1);
+});
+
+test('computeFitScale falls back to 1 for a page with no dimensions', () => {
+  assert.equal(computeFitScale({ width: 0, height: 0 }, { width: 400, height: 400 }), 1);
 });

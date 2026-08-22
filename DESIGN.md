@@ -116,7 +116,8 @@ logic is extracted into its own module so it can be unit-tested without a
 browser:
 
 - `src/pages.js` — page-array transforms and preview zoom maths: `makeSizeKey`,
-  `makeThumbKey`, `clampZoom`, `duplicateAt`, `insertAfter`, `pageFlags`.
+  `makeThumbKey`, `clampZoom`, `computeFitScale`, `duplicateAt`, `insertAfter`,
+  `pageFlags`.
 - `src/blank.js` — blank-page detection thresholds.
 - `src/files.js` — multi-file batch selection, load reporting and failure
   wording (`isPasswordError`, `loadFailureMessage`).
@@ -365,6 +366,13 @@ Generated download blobs are revoked after download.
 ## Changelog
 
 ### 2026-08-22
+- The full preview now fits the phone screen. The fit scale was derived from
+  `window.innerWidth/innerHeight` fractions, which cannot know about the modal
+  header, the control row or the safe-area inset, so a landscape or oversized
+  page rendered wider than the modal and overflowed horizontally. It is now
+  measured from the preview viewport's own content box (`computeFitScale`), and
+  re-measured through a `ResizeObserver` when the device rotates or the address
+  bar collapses.
 - Undo and redo are now visible controls in the top bar, not keyboard-only.
   Previously the toast told users to press Ctrl/Cmd + Z, which is unreachable on
   a touch device.

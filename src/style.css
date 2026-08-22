@@ -754,16 +754,31 @@ button {
   padding: 30px;
 }
 
+/* `inset: 0` resolves against the large viewport, which on a phone includes the
+   strip behind the browser's collapsing address bar — so the modal's own footer
+   ends up under it. `dvh` tracks the visible height instead. Height wins over
+   `bottom` when both are set, and the fallback above still applies where `dvh`
+   is unsupported. */
+@supports (height: 100dvh) {
+  .modal-backdrop { height: 100dvh; }
+}
+
 .preview-modal {
   width: min(920px, 92vw);
   height: min(88vh, 900px);
   background: var(--paper);
   display: flex;
   flex-direction: column;
+  /* A page or control row that ends up wider than the modal must scroll inside
+     its own region, never push the modal past the screen edge. */
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .preview-head {
   height: 58px;
+  /* Fixed-height chrome must not be squeezed by a tall page in the flex column. */
+  flex: none;
   border-bottom: 1px solid var(--rule);
   display: flex;
   align-items: center;
@@ -773,15 +788,24 @@ button {
 
 .large-preview {
   flex: 1;
-  display: grid;
-  place-items: center;
+  /* Without this a flex item's min-height is its content, so a tall page would
+     stretch the modal past the screen instead of scrolling inside it. */
+  min-height: 0;
+  /* Flex + `margin: auto` on the canvas rather than `place-items: center`:
+     centred grid content that overflows cannot be scrolled back to on the top
+     and left edges, auto margins collapse to 0 as soon as it overflows. */
+  display: flex;
   overflow: auto;
+  /* The fit scale is measured from this element's client box, so a classic
+     desktop scrollbar appearing or disappearing would change the measurement and
+     could make the fit oscillate. Reserving the gutter keeps the box constant.
+     Mobile browsers use overlay scrollbars, where it changes nothing. */
+  scrollbar-gutter: stable;
   padding: 25px;
 }
 
 /* When zoomed past fit, let the canvas overflow and scroll to pan it. */
 .large-preview.is-zoomed {
-  place-items: start center;
   cursor: grab;
   /* Pinch is handled in JS, so tell the browser not to claim the gesture while
      still allowing one-finger panning of the zoomed page. */
@@ -789,18 +813,35 @@ button {
 }
 
 .large-preview canvas {
+  margin: auto;
+  /* The canvas is sized in px to match the render; flex must not shrink it, or a
+     zoomed page would be squashed to the container instead of panned. */
+  flex: none;
   background: white;
   box-shadow: 8px 10px 0 rgba(24,23,21,.12);
 }
 
 .preview-controls {
   height: 58px;
+  /* Fixed-height chrome must not be squeezed by a tall page in the flex column. */
+  flex: none;
   border-top: 1px solid var(--rule);
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  /* A control row must never be able to widen the modal past the viewport, so it
+     scrolls as a last resort. `safe center` keeps the first button reachable
+     when it does overflow; browsers that cannot parse it keep plain `center`. */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  justify-content: safe center;
+  scrollbar-width: none;
 }
+
+.preview-controls::-webkit-scrollbar { display: none; }
+
+.preview-controls .tool-button { flex: none; }
 
 .zoom-controls {
   display: flex;
@@ -891,9 +932,32 @@ button {
   .statusbar { padding: 0 16px; }
   .statusbar > span:first-child { display: none; }
   .modal-backdrop { padding: 0; }
-  .preview-modal { width: 100%; height: 100%; }
-  .preview-controls { gap: 4px; padding: 0 8px; }
+  .preview-modal {
+    width: 100%;
+    height: 100%;
+    /* `viewport-fit=cover` puts the modal under the notch and the rounded
+       corners, so the chrome is inset rather than the backdrop — the paper should
+       still reach the physical edge. */
+    padding-left: env(safe-area-inset-left, 0);
+    padding-right: env(safe-area-inset-right, 0);
+  }
+  .preview-head {
+    padding-top: env(safe-area-inset-top, 0);
+    height: auto;
+    min-height: 58px;
+  }
+  .preview-controls {
+    gap: 4px;
+    padding: 0 8px;
+    /* Home-gesture bar on iOS and Android sits over the bottom edge. */
+    padding-bottom: env(safe-area-inset-bottom, 0);
+    height: auto;
+    min-height: 58px;
+  }
   .preview-controls .tool-button { padding: 0 12px; font-size: 12px; }
+  /* The page has to fit the phone, so the viewport keeps as little padding as
+     the shadow needs. */
+  .large-preview { padding: 12px; }
 }
 
 /* Narrow phones: single-hand reach and a tighter gutter. */

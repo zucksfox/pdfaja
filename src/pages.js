@@ -36,6 +36,29 @@ export function clampZoom(value, min, max) {
 }
 
 /**
+ * Fit-to-screen scale for a page inside the space actually available to it.
+ *
+ * The caller has to pass the *measured* container box, not a fraction of the
+ * window: the preview viewport sits inside a modal below a header and above a
+ * toolbar and carries its own padding, so any guess based on
+ * `window.innerWidth/innerHeight` overshoots and makes a page that should fit
+ * overflow and scroll instead.
+ *
+ * Both axes are honoured, so the result is never wider *or* taller than the box.
+ * Degenerate input (a box measured before first layout, a page with no
+ * dimensions) falls back to 1 so the preview still renders at natural size.
+ *
+ * @param {{width: number, height: number}} page - page size in CSS px at scale 1
+ * @param {{width: number, height: number}} box - available content box in CSS px
+ * @returns {number}
+ */
+export function computeFitScale(page, box) {
+  const scale = Math.min(box.width / page.width, box.height / page.height);
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  return scale;
+}
+
+/**
  * Decides which of the two mutually exclusive blank markers a card shows.
  *
  * A page the user inserted is blank by definition, so it must never carry the
