@@ -1,12 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clampZoom, duplicateAt, insertAfter, makeSizeKey } from '../src/pages.js';
+import { clampZoom, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from '../src/pages.js';
 
 const page = (id, extra = {}) => ({ id, sourceIndex: 0, rotation: 0, sourceKey: null, ...extra });
 
 test('makeSizeKey falls back to __original__ when no sourceKey', () => {
   assert.equal(makeSizeKey({ sourceIndex: 2 }), '__original__:2');
   assert.equal(makeSizeKey({ sourceKey: 'blank-x', sourceIndex: 0 }), 'blank-x:0');
+});
+
+test('makeThumbKey includes rotation so a rotated page is a separate raster', () => {
+  assert.equal(makeThumbKey({ sourceIndex: 0, rotation: 0 }), '__original__:0:0');
+  assert.equal(makeThumbKey({ sourceIndex: 0, rotation: 90 }), '__original__:0:90');
+});
+
+test('makeThumbKey normalises rotation so duplicates share one raster', () => {
+  // A duplicate has a different page id but the same pixels, so the key must
+  // match; 360 and -90 have to fold onto 0 and 270.
+  assert.equal(makeThumbKey({ sourceIndex: 3, rotation: 360 }), makeThumbKey({ sourceIndex: 3, rotation: 0 }));
+  assert.equal(makeThumbKey({ sourceIndex: 3, rotation: -90 }), '__original__:3:270');
+});
+
+test('makeThumbKey treats a missing rotation as zero', () => {
+  assert.equal(makeThumbKey({ sourceIndex: 1 }), '__original__:1:0');
 });
 
 test('clampZoom keeps values within bounds', () => {
@@ -55,4 +71,20 @@ test('insertAfter does not mutate the input and no-ops on a missing id', () => {
   const next = insertAfter(pages, 'a', blank);
   assert.equal(pages.length, 1);
   assert.equal(next.length, 2);
+});
+
+test('pageFlags marks an ordinary page with neither badge', () => {
+  assert.deepEqual(pageFlags(page('a')), { inserted: false, flagged: false });
+});
+
+test('pageFlags flags a page the scanner found blank', () => {
+  assert.deepEqual(pageFlags(page('a', { isBlank: true })), { inserted: false, flagged: true });
+});
+
+test('pageFlags never flags an inserted page, even if also marked blank', () => {
+  // A synthetic page is blank by design, so the scanner warning would be noise.
+  assert.deepEqual(
+    pageFlags(page('a', { isSynthetic: true, isBlank: true })),
+    { inserted: true, flagged: false }
+  );
 });

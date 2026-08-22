@@ -12,12 +12,41 @@ export function makeSizeKey(page) {
 }
 
 /**
+ * Cache key for a rasterised thumbnail.
+ *
+ * Rotation is part of the key because a rotated page is a different image, but
+ * page *identity* deliberately is not: two duplicates of the same source page at
+ * the same rotation are pixel-identical and should share one raster.
+ *
+ * @param {{sourceKey?: string|null, sourceIndex: number, rotation?: number}} page
+ * @returns {string}
+ */
+export function makeThumbKey(page) {
+  const rotation = ((page.rotation || 0) % 360 + 360) % 360;
+  return `${makeSizeKey(page)}:${rotation}`;
+}
+
+/**
  * Clamps a zoom level to [min, max] and rounds to 2 decimals so repeated
  * increments do not accumulate floating point drift.
  */
 export function clampZoom(value, min, max) {
   const rounded = Math.round(value * 100) / 100;
   return Math.min(max, Math.max(min, rounded));
+}
+
+/**
+ * Decides which of the two mutually exclusive blank markers a card shows.
+ *
+ * A page the user inserted is blank by definition, so it must never carry the
+ * scanner's warning badge as well — that would suggest it is a problem to fix.
+ *
+ * @param {object} page
+ * @returns {{inserted: boolean, flagged: boolean}}
+ */
+export function pageFlags(page) {
+  const inserted = Boolean(page.isSynthetic);
+  return { inserted, flagged: Boolean(page.isBlank) && !inserted };
 }
 
 /**

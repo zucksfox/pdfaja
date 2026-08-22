@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPdfFile, partitionPdfFiles, summariseLoad } from '../src/files.js';
+import { isPasswordError, isPdfFile, loadFailureMessage, partitionPdfFiles, summariseLoad } from '../src/files.js';
 
 const pdf = (name) => ({ name, type: 'application/pdf' });
 
@@ -77,4 +77,51 @@ test('summariseLoad joins every section of a mixed batch', () => {
 
 test('summariseLoad omits the skipped section when the count is zero', () => {
   assert.equal(summariseLoad({ added: [{ name: 'a.pdf', pages: 1 }], skipped: 0 }), '1 page added from 1 PDF');
+});
+
+test('isPasswordError recognises the PDF.js exception by name', () => {
+  assert.equal(isPasswordError({ name: 'PasswordException', message: 'No password' }), true);
+});
+
+test('isPasswordError falls back to the message when the class is lost', () => {
+  assert.equal(isPasswordError(new Error('Incorrect Password')), true);
+});
+
+test('isPasswordError rejects unrelated errors and nullish input', () => {
+  assert.equal(isPasswordError(new Error('Invalid PDF structure')), false);
+  assert.equal(isPasswordError(null), false);
+  assert.equal(isPasswordError('password'), false);
+});
+
+test('loadFailureMessage returns an empty string when nothing failed', () => {
+  assert.equal(loadFailureMessage(), '');
+  assert.equal(loadFailureMessage({ failed: [] }), '');
+});
+
+test('loadFailureMessage gives an encrypted file actionable wording', () => {
+  assert.equal(
+    loadFailureMessage({ failed: ['locked.pdf'], encrypted: ['locked.pdf'] }),
+    'locked.pdf is password protected. Remove the password, then open it again.'
+  );
+});
+
+test('loadFailureMessage pluralises several encrypted files', () => {
+  assert.equal(
+    loadFailureMessage({ failed: ['a.pdf', 'b.pdf'], encrypted: ['a.pdf', 'b.pdf'] }),
+    'a.pdf, b.pdf are password protected. Remove the password, then open them again.'
+  );
+});
+
+test('loadFailureMessage separates encrypted files from genuinely broken ones', () => {
+  assert.equal(
+    loadFailureMessage({ failed: ['locked.pdf', 'broken.pdf'], encrypted: ['locked.pdf'] }),
+    'locked.pdf is password protected. Remove the password, then open it again. Could not open: broken.pdf.'
+  );
+});
+
+test('loadFailureMessage keeps the generic wording when nothing is encrypted', () => {
+  assert.equal(
+    loadFailureMessage({ failed: ['broken.pdf'] }),
+    'Could not open: broken.pdf.'
+  );
 });

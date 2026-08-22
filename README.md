@@ -41,9 +41,9 @@ PDFs are processed locally in the browser. No PDF upload endpoint is required an
 - Insert blank page
 - Delete pages
 - Rotate pages
-- Undo / redo
+- Undo / redo (toolbar buttons and keyboard)
 - Add pages from other PDFs
-- Large page preview with zoom (100%–400%, wheel / shortcuts)
+- Large page preview with zoom (100%–400%, wheel / pinch / shortcuts)
 - Export progress indicator for large documents
 - Keyboard shortcuts
 - Local-only processing
@@ -86,6 +86,44 @@ file name, so there is nothing to rename after exporting.
 
 The rules live in `src/filename.js` and are covered by `npm test`.
 
+## Duplicating and inserting pages
+
+Each page card carries `⎘` (duplicate) and `＋` (insert blank after) next to the
+rotate and remove buttons.
+
+- Duplicate inserts a copy directly after the original. The copy points at the
+  same source page and keeps its rotation, so nothing is re-parsed and export
+  simply copies that source page twice.
+- Insert blank adds an empty page after the selected one, matching that page's
+  dimensions so it does not stand out. A4 is used when no size is known yet.
+- Blank pages are generated in the browser with pdf-lib and flow through the
+  same thumbnail and export paths as real pages.
+- An inserted blank is labelled `INSERTED` on its card so it is not mistaken for
+  a page whose thumbnail failed to render. That label is deliberately muted
+  rather than using the same warning colour as scanner-detected blanks.
+- Both actions are single undo steps, and inserted blanks are excluded from the
+  `Remove blank pages` scan and from the `+n` merged-source badge.
+- On touch screens duplicate and insert-blank sit behind the `⋯` button on the
+  card, so four comfortable targets fit instead of five cramped ones.
+
+## Previewing and zooming
+
+Clicking a page opens the large preview. The preview opens fit-to-screen (100%)
+and zooms up to 400%.
+
+- `＋` / `−` in the preview toolbar, or `Ctrl/Cmd + wheel` over the page.
+- On touch, pinch with two fingers.
+- Keyboard: `+` / `-` to zoom, `0` to reset to fit, `←` / `→` to change page,
+  `Escape` to close.
+- Above 100% the page can be scrolled to pan. Changing page resets the zoom.
+
+## Exporting large documents
+
+Export runs entirely in the browser. For documents over 20 pages the export
+button shows a percentage and the status bar shows `EXPORTING n/total`, with the
+loop yielding periodically so the browser keeps painting instead of looking
+frozen.
+
 ## Selecting several pages
 
 Three ways to build a selection:
@@ -107,6 +145,29 @@ nothing is removed and the pages are selected for review instead.
 
 The thresholds live in `src/blank.js` and are covered by `npm test`.
 
+## Performance notes
+
+Two things keep a long document usable:
+
+- **Thumbnails are cached as rasters**, keyed by source, page index and
+  rotation. Rearranging, deleting, undoing or rotating one page repaints the
+  board from those cached images instead of asking pdf.js to render every page
+  again. Two duplicates of the same page at the same rotation share one raster.
+  The cache holds 40 entries and evicts the least recently painted.
+- **Thumbnails render lazily** via `IntersectionObserver` with a 300px margin,
+  four at a time, so opening a 200-page PDF does not queue 200 renders up front.
+
+pdf-lib is only loaded on the first write — exporting or inserting a blank page.
+Opening and rearranging a document never downloads it.
+
+## Handling problem files
+
+- Password-protected PDFs are reported as such by name, with instructions to
+  remove the password, rather than a generic "could not open".
+- A file that fails never aborts the rest of the batch.
+- Anything that escapes the per-operation error handling surfaces as a toast, so
+  a failure is never silent.
+
 ## Tests
 
 ```bash
@@ -114,8 +175,9 @@ npm test
 ```
 
 Node's built-in test runner covers the blank page detection maths in
-`src/blank.js`, the file-batch helpers in `src/files.js`, the export name
-rules in `src/filename.js`, and the page-mutation and zoom logic in `src/pages.js`.
+`src/blank.js`, the file-batch helpers and failure wording in `src/files.js`, the
+export name rules in `src/filename.js`, and the page-mutation, thumbnail-cache
+key and zoom logic in `src/pages.js`.
 Rendering and PDF export are not covered by automated tests.
 
 ## Interaction bugfix

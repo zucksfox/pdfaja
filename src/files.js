@@ -35,6 +35,52 @@ function plural(count, singular, pluralForm) {
 }
 
 /**
+ * True when a PDF.js load rejection means the file is encrypted rather than
+ * broken. PDF.js raises `PasswordException`; the message check is a fallback in
+ * case an error crosses a boundary that loses the class.
+ *
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isPasswordError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'PasswordException') return true;
+  return typeof error.message === 'string' && /password/i.test(error.message);
+}
+
+/**
+ * Builds the failure toast for a load batch. Encrypted files get their own
+ * sentence because "could not open" gives the user nothing to act on, whereas
+ * "remove the password first" does.
+ *
+ * @param {object} [result]
+ * @param {string[]} [result.failed] Names that could not be parsed, encrypted
+ *   ones included, so counts stay consistent with summariseLoad().
+ * @param {string[]} [result.encrypted] Subset of `failed` that is password
+ *   protected.
+ * @returns {string} Empty string when nothing failed.
+ */
+export function loadFailureMessage(result = {}) {
+  const { failed = [], encrypted = [] } = result;
+  if (!failed.length) return '';
+
+  const encryptedSet = new Set(encrypted);
+  const broken = failed.filter((name) => !encryptedSet.has(name));
+  const parts = [];
+
+  if (encrypted.length) {
+    parts.push(
+      `${encrypted.join(', ')} ${plural(encrypted.length, 'is', 'are')} password protected. Remove the password, then open ${plural(encrypted.length, 'it', 'them')} again.`
+    );
+  }
+  if (broken.length) {
+    parts.push(`Could not open: ${broken.join(', ')}.`);
+  }
+
+  return parts.join(' ');
+}
+
+/**
  * Builds the status line shown after a batch of files is loaded.
  *
  * @param {object} [result]

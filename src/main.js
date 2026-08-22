@@ -1,11 +1,10 @@
 import './style.css';
-import { PDFDocument, degrees } from 'pdf-lib';
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
 import pdfWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import Sortable from 'sortablejs';
 import { BLANK_SAMPLE_WIDTH, isBlankPixelData, sampleRegion } from './blank.js';
-import { partitionPdfFiles, summariseLoad } from './files.js';
-import { clampZoom, duplicateAt, insertAfter, makeSizeKey } from './pages.js';
+import { isPasswordError, loadFailureMessage, partitionPdfFiles, summariseLoad } from './files.js';
+import { clampZoom, duplicateAt, insertAfter, makeSizeKey, makeThumbKey, pageFlags } from './pages.js';
 import {
   MAX_NAME_LENGTH,
   deriveExportName,
@@ -31,6 +30,9 @@ const state = {
   previewIndex: null,
   // Large-preview zoom level (1 == fit-to-screen). Reset each time it opens.
   previewZoom: 1,
+  // In-flight PDF.js render task for the large preview, so a rapid zoom or page
+  // change can cancel it instead of racing on the same canvas.
+  previewRenderTask: null,
   isExporting: false,
   // Multi-select mode: click toggles selection and dragging draws a marquee.
   selectMode: false,
@@ -49,6 +51,13 @@ const state = {
   // Rendered source dimensions per page, so an inserted blank can match its
   // neighbour. Key is `${sourceKey}:${sourceIndex}`.
   pageSizes: new Map(),
+  // Rasterised thumbnails, keyed `${sourceKey}:${sourceIndex}:${rotation}`, so a
+  // reorder or an undo repaints from memory instead of re-rendering every page.
+  // Insertion order is recency: see cacheThumbnail() / paintCachedThumbnail().
+  thumbCache: new Map(),
+  // IntersectionObserver driving lazy thumbnail rendering. Replaced on every
+  // full board render because renderEditor() rebuilds the cards.
+  thumbObserver: null,
   // Whether the next file picked replaces the document or is appended to it.
   fileIntent: 'replace',
   sortable: null,
@@ -59,6 +68,16 @@ const state = {
 // does not queue hundreds of parallel PDF.js render tasks.
 const RENDER_CONCURRENCY = 4;
 
+// CSS width a thumbnail is rasterised for. Large enough to read a page at a
+// glance, small enough that a 200-page document does not exhaust memory.
+const THUMB_TARGET_WIDTH = 260;
+
+// Cached rasters are roughly 1.5 MB each at 2x device pixel ratio, so the cache
+// has to be bounded or a 200-page document would hold hundreds of megabytes.
+// 40 is well above the ~24 cards that fit a large viewport, so the pages the
+// user is actually looking at are never the ones evicted.
+const THUMB_CACHE_LIMIT = 40;
+
 // Fallback size (A4 portrait, in PDF points) for an inserted blank page when no
 // neighbouring page is available to copy dimensions from.
 const A4 = { width: 595.28, height: 841.89 };
@@ -66,12 +85,32 @@ const A4 = { width: 595.28, height: 841.89 };
 // Large-preview zoom bounds. 1 == fit-to-screen.
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
+// Buttons take a coarser step than continuous gestures: a click should move a
+// visible amount, while wheel and pinch are quantised so a small movement does
+// not start and cancel a render on every frame.
+const ZOOM_BUTTON_STEP = 0.5;
+const ZOOM_GESTURE_STEP = 0.25;
 
 // Matches MAX_NAME_LENGTH in filename.js so the field cannot accept characters
 // that sanitizeFileName() would silently discard.
 const NAME_INPUT_MAXLENGTH = MAX_NAME_LENGTH;
 
 const uid = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+
+// Touch users have no Ctrl/Cmd, so the toast points at the button that now
+// exists in the top bar rather than naming a shortcut they cannot press.
+const UNDO_HINT = 'Undo with ↶ or Ctrl/Cmd + Z.';
+
+/**
+ * pdf-lib is only needed to write a PDF — exporting, or generating a blank page.
+ * Viewing and rearranging use pdf.js alone, so it is loaded on first write
+ * instead of being bundled into the initial download.
+ */
+let pdfLibPromise = null;
+function loadPdfLib() {
+  pdfLibPromise ??= import('pdf-lib');
+  return pdfLibPromise;
+}
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (char) => ({
@@ -127,11 +166,16 @@ function renderShell() {
   app.innerHTML = `
     <div class="app-shell">
       <header class="topbar">
-        <button class="brand" id="brandBtn" aria-label="Back to upload">
+        <button class="brand" id="brandBtn" title="Start over" aria-label="Start over and return to upload">
+          <span class="brand-mark" aria-hidden="true">e</span>
+          <span class="brand-word">editpdfaja</span>
         </button>
         <div class="topbar-center">
+          <span class="eyebrow" id="topbarContext"></span>
         </div>
         <div class="top-actions">
+          <button class="icon-button" id="undoBtn" title="Undo (Ctrl/Cmd + Z)" aria-label="Undo" disabled>↶</button>
+          <button class="icon-button" id="redoBtn" title="Redo (Ctrl/Cmd + Shift + Z)" aria-label="Redo" disabled>↷</button>
           <button class="button button-dark" id="exportBtn" disabled>Export PDF ↗</button>
         </div>
       </header>
@@ -139,7 +183,7 @@ function renderShell() {
       <main id="main"></main>
 
       <footer class="statusbar" id="statusbar">
-        <span>editpdfaja</span>
+        <span>LOCAL PROCESSING · NO UPLOAD</span>
         <span id="statusRight"></span>
       </footer>
     </div>
@@ -167,13 +211,16 @@ function render() {
   if (state.file && state.pages.length) {
     renderEditor();
 
-    // renderEditor() creates fresh canvas elements. Re-render their PDF
-    // thumbnails after every state change (delete, reorder, rotate, undo, etc.).
+    // renderEditor() creates fresh canvas elements. Cached rasters are painted
+    // back immediately and only uncached pages are re-rendered, so a reorder or
+    // undo no longer re-rasterises the document.
     // Use a microtask so the new DOM is fully attached before PDF.js starts.
     queueMicrotask(() => {
-      renderVisibleThumbnails().catch((error) => {
+      try {
+        renderVisibleThumbnails();
+      } catch (error) {
         console.error('thumbnail refresh', error);
-      });
+      }
     });
   } else {
     renderUpload();
@@ -188,7 +235,11 @@ function renderUpload() {
       <div class="upload-copy">
         <p class="eyebrow">DOCUMENT WORKSPACE</p>
         <h1>Edit<br><em>PDF Kamu</em></h1>
-        <p class="lead">Lebih Gampang & Cepat</p>
+        <p class="lead">Lebih Gampang &amp; Cepat</p>
+        <p class="trust-copy">
+          File kamu dibuka langsung di browser ini dan tidak pernah dikirim ke server mana pun.
+          Tidak ada unggahan, tidak ada penyimpanan.
+        </p>
       </div>
 
       <button class="dropzone" id="dropzone" type="button" ${busy ? 'disabled' : ''}>
@@ -337,6 +388,9 @@ function renderEditor() {
 function sourceNames() {
   const names = [];
   for (const page of state.pages) {
+    // Inserted blank pages are generated, not loaded, so they must not count as
+    // an extra source or the '+n' merge tag over-reports the file count.
+    if (page.isSynthetic) continue;
     const name = page.sourceName || state.file?.name || 'document.pdf';
     if (!names.includes(name)) names.push(name);
   }
@@ -358,13 +412,22 @@ function pageCard(page, index, options = {}) {
   const sourceName = page.sourceName || state.file?.name || '';
   // Only worth showing the origin once more than one PDF is in play.
   const showSource = options.showSource && sourceName;
+  // A deliberately inserted blank looks identical to a page whose thumbnail
+  // failed, so label it. Kept visually distinct from the scanner's BLANK
+  // warning: this one is expected, so it uses muted rather than Signal.
+  const { inserted, flagged } = pageFlags(page);
+  const stateLabel = [
+    selected ? ', selected' : '',
+    flagged ? ', detected blank' : '',
+    inserted ? ', inserted blank page' : '',
+  ].join('');
   return `
     <article
-      class="page-card ${selected ? 'is-selected' : ''} ${page.isBlank ? 'is-blank' : ''}"
+      class="page-card ${selected ? 'is-selected' : ''} ${flagged ? 'is-blank' : ''} ${inserted ? 'is-inserted' : ''}"
       data-id="${page.id}"
       data-index="${index}"
       tabindex="0"
-      aria-label="Page ${index + 1}${showSource ? ` from ${escapeHtml(sourceName)}` : ''}${selected ? ', selected' : ''}${page.isBlank ? ', detected blank' : ''}"
+      aria-label="Page ${index + 1}${showSource ? ` from ${escapeHtml(sourceName)}` : ''}${stateLabel}"
       aria-selected="${selected}"
       role="option"
     >
@@ -372,7 +435,8 @@ function pageCard(page, index, options = {}) {
       <div class="page-preview">
         <canvas class="thumbnail" data-page-id="${page.id}"></canvas>
         <div class="page-loading">Loading</div>
-        ${page.isBlank ? '<span class="blank-badge">BLANK</span>' : ''}
+        ${flagged ? '<span class="blank-badge">BLANK</span>' : ''}
+        ${inserted ? '<span class="inserted-badge">INSERTED</span>' : ''}
       </div>
       ${showSource ? `<p class="page-source" title="${escapeHtml(sourceName)}">${escapeHtml(sourceName)}</p>` : ''}
       <button class="select-toggle" data-action="select" aria-label="${selected ? 'Deselect' : 'Select'} page ${index + 1}">
@@ -381,8 +445,9 @@ function pageCard(page, index, options = {}) {
       <div class="page-actions">
         <button data-action="rotate-left" title="Rotate left" aria-label="Rotate page left">↺</button>
         <button data-action="rotate-right" title="Rotate right" aria-label="Rotate page right">↻</button>
-        <button data-action="duplicate" title="Duplicate page" aria-label="Duplicate page">⎘</button>
-        <button data-action="insert-blank" title="Insert blank page after" aria-label="Insert blank page after this one">＋</button>
+        <button class="is-overflow-action" data-action="duplicate" title="Duplicate page" aria-label="Duplicate page">⎘</button>
+        <button class="is-overflow-action" data-action="insert-blank" title="Insert blank page after" aria-label="Insert blank page after this one">＋</button>
+        <button class="actions-more" data-action="more" title="More actions" aria-label="More actions for this page" aria-expanded="false">⋯</button>
         <button data-action="delete" title="Remove page" aria-label="Remove page">×</button>
       </div>
     </article>
@@ -458,6 +523,8 @@ function bindEditorEvents() {
   document.querySelector('#multiSelectBtn').onclick = () => setSelectMode(!state.selectMode);
   document.querySelector('#blankScanBtn').onclick = () => removeBlankPages();
 
+  setupToolbarFade();
+
   document.querySelector('#selectAllBtn').onclick = () => {
     if (state.selected.size === state.pages.length) {
       state.selected.clear();
@@ -507,6 +574,20 @@ function bindEditorEvents() {
         }
         if (action === 'rotate-right') {
           rotatePages([id], 90);
+          return;
+        }
+        if (action === 'more') {
+          // Touch layouts hide the secondary actions behind this button because
+          // five 34px targets do not fit a two-column card without covering the
+          // page. Toggling a class is enough: CSS owns which buttons show, and
+          // it swaps the row rather than extending it.
+          const willOpen = !card.classList.contains('is-actions-open');
+          // Only one card's overflow open at a time, so the board stays quiet.
+          closeCardOverflows();
+          if (willOpen) {
+            card.classList.add('is-actions-open');
+            card.querySelector('[data-action="more"]')?.setAttribute('aria-expanded', 'true');
+          }
           return;
         }
         if (action === 'duplicate') {
@@ -561,6 +642,33 @@ function bindEditorEvents() {
   });
 }
 
+/**
+ * Drops the toolbar's right-edge fade once it is scrolled to the end, so the
+ * hint only appears while there is genuinely more to reach. The fade itself is
+ * CSS and only active on narrow screens; this just toggles the end state.
+ */
+function setupToolbarFade() {
+  const toolbar = document.querySelector('.toolbar');
+  if (!toolbar) return;
+  const update = () => {
+    const atEnd = toolbar.scrollLeft + toolbar.clientWidth >= toolbar.scrollWidth - 1;
+    toolbar.classList.toggle('is-scroll-end', atEnd);
+  };
+  toolbar.addEventListener('scroll', update, { passive: true });
+  update();
+}
+
+/**
+ * Collapses any card whose overflow actions are open. Used before opening
+ * another card's overflow and when a tap lands elsewhere on the board.
+ */
+function closeCardOverflows() {
+  document.querySelectorAll('.page-card.is-actions-open').forEach((card) => {
+    card.classList.remove('is-actions-open');
+    card.querySelector('[data-action="more"]')?.setAttribute('aria-expanded', 'false');
+  });
+}
+
 function setSelectMode(enabled) {
   state.selectMode = enabled;
   // Sortable would swallow the marquee gesture, so it is destroyed while the
@@ -581,12 +689,15 @@ function updateSelectionUI() {
   document.querySelectorAll('.page-card').forEach((card) => {
     const selected = state.selected.has(card.dataset.id);
     const index = Number(card.dataset.index);
-    const isBlank = state.pages[index]?.isBlank;
+    const page = state.pages[index];
+    const { inserted, flagged } = page ? pageFlags(page) : { inserted: false, flagged: false };
     card.classList.toggle('is-selected', selected);
     card.setAttribute('aria-selected', String(selected));
+    // Rebuilt in the same order pageCard() uses so the label does not change
+    // shape between a full render and a selection-only repaint.
     card.setAttribute(
       'aria-label',
-      `Page ${index + 1}${selected ? ', selected' : ''}${isBlank ? ', detected blank' : ''}`
+      `Page ${index + 1}${selected ? ', selected' : ''}${flagged ? ', detected blank' : ''}${inserted ? ', inserted blank page' : ''}`
     );
     const toggle = card.querySelector('.select-toggle');
     if (toggle) {
@@ -867,7 +978,7 @@ function duplicatePage(id) {
   state.selected.clear();
   state.selectionAnchor = null;
   render();
-  showToast('Page duplicated. Undo with Ctrl/Cmd + Z.');
+  showToast(`Page duplicated. ${UNDO_HINT}`);
 }
 
 /**
@@ -896,7 +1007,7 @@ function insertBlankAfter(id) {
   state.selected.clear();
   state.selectionAnchor = null;
   render();
-  showToast('Blank page inserted. Undo with Ctrl/Cmd + Z.');
+  showToast(`Blank page inserted. ${UNDO_HINT}`);
 }
 
 /**
@@ -905,6 +1016,7 @@ function insertBlankAfter(id) {
  */
 async function getBlankPdfBytes(sourceKey) {
   if (state.blankBytesCache.has(sourceKey)) return state.blankBytesCache.get(sourceKey);
+  const { PDFDocument } = await loadPdfLib();
   const size = state.blankPages.get(sourceKey) || A4;
   const doc = await PDFDocument.create();
   doc.addPage([size.width, size.height]);
@@ -941,7 +1053,7 @@ async function loadFiles(files) {
   // Previously both buttons shared one code path, so 'Change' silently appended.
   const replaceFirst = state.fileIntent === 'replace' || !state.file;
   const queue = [...accepted];
-  const result = { replaced: null, added: [], failed: [], skipped: skipped.length };
+  const result = { replaced: null, added: [], failed: [], encrypted: [], skipped: skipped.length };
 
   state.isLoading = true;
   // A full render() here would rasterise every existing thumbnail again for
@@ -958,6 +1070,7 @@ async function loadFiles(files) {
       } catch (error) {
         console.error('load', first.name, error);
         result.failed.push(first.name);
+        if (isPasswordError(error)) result.encrypted.push(first.name);
         // Nothing to append onto if the base document failed to open.
         queue.length = 0;
       }
@@ -974,6 +1087,7 @@ async function loadFiles(files) {
         } catch (error) {
           console.error('load', file.name, error);
           result.failed.push(file.name);
+          if (isPasswordError(error)) result.encrypted.push(file.name);
         }
       }
       // A batch where every append failed would leave a no-op undo step.
@@ -988,7 +1102,7 @@ async function loadFiles(files) {
 
   const summary = summariseLoad(result);
   if (result.failed.length) {
-    showToast(`Could not open: ${result.failed.join(', ')}. ${summary}`);
+    showToast(`${loadFailureMessage(result)} ${summary}`.trim());
   } else if (summary && (result.added.length || result.skipped)) {
     showToast(summary);
   }
@@ -1046,6 +1160,17 @@ async function replaceWithFile(file) {
   state.exportName = deriveExportName(file.name);
   state.extraDocuments = new Map();
   state.pdfCache = new Map([['__original__', pdf]]);
+  // Blank-page sources and measured page sizes belong to the previous document.
+  // Keeping them would leak memory and let a stale '__original__:0' size decide
+  // the dimensions of a blank page inserted into this new document.
+  state.blankPages = new Map();
+  state.blankBytesCache = new Map();
+  state.pageSizes = new Map();
+  // Rasters belong to the previous document's pages, and '__original__' keys
+  // would collide with the new one.
+  state.thumbCache = new Map();
+  state.thumbObserver?.disconnect();
+  state.thumbObserver = null;
   state.pages = Array.from({ length: pdf.numPages }, (_, index) => ({
     id: uid(),
     sourceIndex: index,
@@ -1117,43 +1242,146 @@ async function runPool(items, limit, worker) {
   await Promise.all(runners);
 }
 
-async function renderVisibleThumbnails() {
+/**
+ * Paints a cached raster into a card's canvas, sizing it to match.
+ * Returns false when nothing is cached for that page yet.
+ */
+function paintCachedThumbnail(canvas, item) {
+  const key = makeThumbKey(item);
+  const cached = state.thumbCache.get(key);
+  if (!cached) return false;
+  // Re-insert so the Map's insertion order doubles as recency for eviction.
+  state.thumbCache.delete(key);
+  state.thumbCache.set(key, cached);
+  canvas.width = cached.width;
+  canvas.height = cached.height;
+  canvas.style.width = `${cached.cssWidth}px`;
+  canvas.style.height = `${cached.cssHeight}px`;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(cached.canvas, 0, 0);
+  return true;
+}
+
+/**
+ * Stores a raster and drops the least recently used entries once the cache is
+ * over its limit, so a long document cannot grow it without bound.
+ */
+function cacheThumbnail(key, entry) {
+  state.thumbCache.set(key, entry);
+  while (state.thumbCache.size > THUMB_CACHE_LIMIT) {
+    const oldest = state.thumbCache.keys().next().value;
+    state.thumbCache.delete(oldest);
+  }
+}
+
+/**
+ * Rasterises one page into the thumbnail cache and paints it.
+ * Renders into a detached canvas so the cached copy survives the card being
+ * replaced by the next full board render.
+ */
+async function renderThumbnail(item) {
+  const canvas = document.querySelector(`canvas[data-page-id="${item.id}"]`);
+  if (!canvas) return;
+  const loading = canvas.parentElement.querySelector('.page-loading');
+
+  try {
+    if (paintCachedThumbnail(canvas, item)) {
+      loading?.remove();
+      return;
+    }
+
+    const sourcePdf = await getSourcePdf(item);
+    const page = await sourcePdf.getPage(item.sourceIndex + 1);
+    const rotation = ((page.rotate || 0) + item.rotation + 360) % 360;
+    const baseViewport = page.getViewport({ scale: 1, rotation });
+    // Remember the un-rotated source size so an inserted blank page can match
+    // the dimensions of the page it was inserted after.
+    const unrotated = page.getViewport({ scale: 1, rotation: 0 });
+    state.pageSizes.set(makeSizeKey(item), { width: unrotated.width, height: unrotated.height });
+    const scale = THUMB_TARGET_WIDTH / baseViewport.width;
+    const viewport = page.getViewport({ scale, rotation });
+
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.floor(viewport.width * ratio);
+    offscreen.height = Math.floor(viewport.height * ratio);
+
+    const ctx = offscreen.getContext('2d', { alpha: false });
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    cacheThumbnail(makeThumbKey(item), {
+      canvas: offscreen,
+      width: offscreen.width,
+      height: offscreen.height,
+      cssWidth: viewport.width,
+      cssHeight: viewport.height,
+    });
+
+    // The board may have re-rendered while this was in flight, so look the
+    // canvas up again rather than trusting the reference from before the await.
+    const target = document.querySelector(`canvas[data-page-id="${item.id}"]`);
+    if (target && paintCachedThumbnail(target, item)) {
+      target.parentElement.querySelector('.page-loading')?.remove();
+    }
+  } catch (error) {
+    console.error('thumbnail', error);
+    if (loading) loading.textContent = 'Preview unavailable';
+  }
+}
+
+/**
+ * Sets up lazy thumbnail rendering for the current board.
+ *
+ * Cached pages are painted straight away — that is what makes a reorder, undo or
+ * single rotate cheap, since it no longer re-rasterises the whole document.
+ * Everything else is rendered when its card approaches the viewport, a few at a
+ * time.
+ */
+function renderVisibleThumbnails() {
   if (!state.pages.length) return;
 
-  // Render every thumbnail at low resolution, a few at a time so a long
-  // document does not queue hundreds of parallel PDF.js render tasks.
-  await runPool(state.pages, RENDER_CONCURRENCY, async (item) => {
-    const canvas = document.querySelector(`canvas[data-page-id="${item.id}"]`);
-    if (!canvas) return;
-    const loading = canvas.parentElement.querySelector('.page-loading');
-    try {
-      const sourcePdf = await getSourcePdf(item);
+  state.thumbObserver?.disconnect();
 
-      const page = await sourcePdf.getPage(item.sourceIndex + 1);
-      const rotation = ((page.rotate || 0) + item.rotation + 360) % 360;
-      const baseViewport = page.getViewport({ scale: 1, rotation });
-      // Remember the un-rotated source size so an inserted blank page can match
-      // the dimensions of the page it was inserted after.
-      const unrotated = page.getViewport({ scale: 1, rotation: 0 });
-      state.pageSizes.set(makeSizeKey(item), { width: unrotated.width, height: unrotated.height });
-      const targetWidth = 260;
-      const scale = targetWidth / baseViewport.width;
-      const viewport = page.getViewport({ scale, rotation });
+  const byId = new Map(state.pages.map((item) => [item.id, item]));
+  const queue = [];
+  let active = 0;
 
-      const ratio = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(viewport.width * ratio);
-      canvas.height = Math.floor(viewport.height * ratio);
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
-
-      const ctx = canvas.getContext('2d', { alpha: false });
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      await page.render({ canvasContext: ctx, viewport }).promise;
-      loading?.remove();
-    } catch (error) {
-      console.error('thumbnail', error);
-      if (loading) loading.textContent = 'Preview unavailable';
+  const drain = () => {
+    while (active < RENDER_CONCURRENCY && queue.length) {
+      const item = queue.shift();
+      active += 1;
+      renderThumbnail(item).finally(() => {
+        active -= 1;
+        drain();
+      });
     }
+  };
+
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const item = byId.get(entry.target.dataset.id);
+      // Unobserve immediately: a card only needs rendering once, and leaving it
+      // observed would re-queue it on every scroll past.
+      observer.unobserve(entry.target);
+      if (item) queue.push(item);
+    }
+    drain();
+  }, { root: null, rootMargin: '300px 0px', threshold: 0 });
+
+  state.thumbObserver = observer;
+
+  document.querySelectorAll('.page-card').forEach((card) => {
+    const item = byId.get(card.dataset.id);
+    if (!item) return;
+    const canvas = card.querySelector('canvas[data-page-id]');
+    if (canvas && paintCachedThumbnail(canvas, item)) {
+      card.querySelector('.page-loading')?.remove();
+      return;
+    }
+    observer.observe(card);
   });
 }
 
@@ -1206,7 +1434,16 @@ async function removeBlankPages() {
     const blankIds = [];
     let scanned = 0;
 
-    await runPool(state.pages, RENDER_CONCURRENCY, async (item) => {
+    // Pages the user inserted on purpose are blank by definition, so scanning
+    // them would only offer to undo a deliberate action.
+    const scannable = state.pages.filter((page) => !page.isSynthetic);
+
+    if (!scannable.length) {
+      showToast('Nothing to scan — every page was inserted as blank.');
+      return;
+    }
+
+    await runPool(scannable, RENDER_CONCURRENCY, async (item) => {
       try {
         item.isBlank = await detectBlankPage(item);
         if (item.isBlank) blankIds.push(item.id);
@@ -1215,7 +1452,7 @@ async function removeBlankPages() {
         item.isBlank = false;
       }
       scanned++;
-      if (button) button.textContent = `Scanning ${scanned}/${state.pages.length}…`;
+      if (button) button.textContent = `Scanning ${scanned}/${scannable.length}…`;
     });
 
     if (!blankIds.length) {
@@ -1238,7 +1475,7 @@ async function removeBlankPages() {
     state.selected.clear();
     state.selectionAnchor = null;
     render();
-    showToast(`${removed} blank ${removed === 1 ? 'page' : 'pages'} removed. Undo with Ctrl/Cmd + Z.`);
+    showToast(`${removed} blank ${removed === 1 ? 'page' : 'pages'} removed. ${UNDO_HINT}`);
   } catch (error) {
     console.error(error);
     showToast('Blank page scan failed.');
@@ -1268,6 +1505,7 @@ async function exportPdf() {
   const showProgress = total > 20;
 
   try {
+    const { PDFDocument, degrees } = await loadPdfLib();
     const output = await PDFDocument.create();
     const sources = new Map();
 
@@ -1376,19 +1614,59 @@ async function openPreview(index) {
     rotatePages([page.id], 90);
     openPreview(state.previewIndex);
   };
-  document.querySelector('#zoomIn').onclick = () => setPreviewZoom(state.previewZoom + 0.5);
-  document.querySelector('#zoomOut').onclick = () => setPreviewZoom(state.previewZoom - 0.5);
+  document.querySelector('#zoomIn').onclick = () => setPreviewZoom(state.previewZoom + ZOOM_BUTTON_STEP);
+  document.querySelector('#zoomOut').onclick = () => setPreviewZoom(state.previewZoom - ZOOM_BUTTON_STEP);
 
   // Ctrl/Cmd + wheel and pinch-style trackpad gestures zoom the page.
   const viewportEl = document.querySelector('#largePreviewViewport');
   viewportEl.addEventListener('wheel', (e) => {
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
-    setPreviewZoom(state.previewZoom + (e.deltaY < 0 ? 0.25 : -0.25));
+    setPreviewZoom(state.previewZoom + (e.deltaY < 0 ? ZOOM_GESTURE_STEP : -ZOOM_GESTURE_STEP));
   }, { passive: false });
+
+  bindPinchZoom(viewportEl);
 
   await renderLargePreview(page);
   updateZoomUI();
+}
+
+/**
+ * Two-finger pinch zoom for touch screens, where the buttons are the only other
+ * way in (there is no wheel and no keyboard).
+ *
+ * The gesture is quantised to the same 0.25 step the wheel uses. Without that,
+ * every pixel of finger movement would start and cancel a PDF.js render.
+ */
+function bindPinchZoom(viewportEl) {
+  let startDistance = 0;
+  let startZoom = 1;
+
+  const distanceBetween = (touches) => {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.hypot(dx, dy);
+  };
+
+  viewportEl.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 2) return;
+    startDistance = distanceBetween(e.touches);
+    startZoom = state.previewZoom;
+  }, { passive: true });
+
+  viewportEl.addEventListener('touchmove', (e) => {
+    if (e.touches.length !== 2 || !startDistance) return;
+    // Claim the gesture so the browser does not also zoom the whole page.
+    e.preventDefault();
+    const ratio = distanceBetween(e.touches) / startDistance;
+    setPreviewZoom(Math.round((startZoom * ratio) / ZOOM_GESTURE_STEP) * ZOOM_GESTURE_STEP);
+  }, { passive: false });
+
+  viewportEl.addEventListener('touchend', (e) => {
+    // Reset only once both fingers are gone, so lifting one does not restart
+    // the gesture from a stale distance.
+    if (e.touches.length < 2) startDistance = 0;
+  }, { passive: true });
 }
 
 /** Clamps and applies a new zoom level, then re-renders the current page. */
@@ -1397,6 +1675,8 @@ function setPreviewZoom(next) {
   if (clamped === state.previewZoom) return;
   state.previewZoom = clamped;
   const page = state.pages[state.previewIndex];
+  // Fire and forget: renderLargePreview serialises overlapping calls itself, so
+  // holding a zoom button does not stack render tasks on one canvas.
   if (page) renderLargePreview(page);
   updateZoomUI();
 }
@@ -1416,6 +1696,13 @@ function updateZoomUI() {
 async function renderLargePreview(item) {
   const canvas = document.querySelector('#largeCanvas');
   if (!canvas) return;
+
+  // PDF.js throws if the same canvas is rendered twice concurrently, which is
+  // easy to trigger by clicking zoom quickly. Cancel any in-flight task first.
+  if (state.previewRenderTask) {
+    state.previewRenderTask.cancel();
+    state.previewRenderTask = null;
+  }
 
   const sourcePdf = await getSourcePdf(item);
   const page = await sourcePdf.getPage(item.sourceIndex + 1);
@@ -1440,11 +1727,22 @@ async function renderLargePreview(item) {
 
   const ctx = canvas.getContext('2d', { alpha: false });
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  await page.render({ canvasContext: ctx, viewport: finalViewport }).promise;
+  const task = page.render({ canvasContext: ctx, viewport: finalViewport });
+  state.previewRenderTask = task;
+  try {
+    await task.promise;
+  } catch (error) {
+    // A cancelled render is expected while zooming; anything else is a bug.
+    if (error?.name !== 'RenderingCancelledException') throw error;
+  } finally {
+    if (state.previewRenderTask === task) state.previewRenderTask = null;
+  }
 }
 
 function closePreview() {
   document.querySelector('#modalRoot').innerHTML = '';
+  state.previewRenderTask?.cancel();
+  state.previewRenderTask = null;
   state.previewIndex = null;
   state.previewZoom = 1;
 }
@@ -1453,13 +1751,28 @@ function updateStatus() {
   const status = document.querySelector('#statusRight');
   const exportButton = document.querySelector('#exportBtn');
   if (!status) return;
+
+  // Undo/redo are updated first because the branches below return early, and a
+  // history entry can exist in every one of those states.
+  const undoButton = document.querySelector('#undoBtn');
+  const redoButton = document.querySelector('#redoBtn');
+  if (undoButton) undoButton.disabled = state.history.length === 0 || state.isLoading;
+  if (redoButton) redoButton.disabled = state.future.length === 0 || state.isLoading;
+
+  const context = document.querySelector('#topbarContext');
+  if (context) {
+    context.textContent = state.file
+      ? `${state.pages.length} PAGE${state.pages.length === 1 ? '' : 'S'}`
+      : '';
+  }
+
   if (state.isLoading && state.loadProgress) {
     status.textContent = state.loadProgress.toUpperCase();
     if (exportButton) exportButton.disabled = true;
     return;
   }
   if (!state.file) {
-    status.textContent = 'zucksfox';
+    status.textContent = 'READY';
     if (exportButton) exportButton.disabled = true;
     return;
   }
@@ -1467,11 +1780,6 @@ function updateStatus() {
     ? `${state.pages.length} PAGES · ${state.selected.size} SELECTED · MULTI-SELECT ON · DRAG TO LASSO`
     : `${state.pages.length} PAGES · ${state.selected.size} SELECTED · CLICK TO PREVIEW · SHIFT TO RANGE`;
   if (exportButton) exportButton.disabled = !state.pages.length || state.isExporting;
-
-  const undoButton = document.querySelector('#undoBtn');
-  const redoButton = document.querySelector('#redoBtn');
-  if (undoButton) undoButton.disabled = state.history.length === 0;
-  if (redoButton) redoButton.disabled = state.future.length === 0;
 }
 
 function showToast(message) {
@@ -1501,8 +1809,13 @@ function resetApp() {
   state.blankPages = new Map();
   state.blankBytesCache = new Map();
   state.pageSizes = new Map();
+  state.thumbCache = new Map();
+  state.thumbObserver?.disconnect();
+  state.thumbObserver = null;
   state.previewIndex = null;
   state.previewZoom = 1;
+  state.previewRenderTask?.cancel();
+  state.previewRenderTask = null;
   state.selectMode = false;
   state.isScanning = false;
   state.isLoading = false;
@@ -1516,7 +1829,12 @@ function resetApp() {
 }
 
 document.addEventListener('click', (e) => {
-  if (e.target.id === 'brandBtn') {
+  // A tap anywhere that is not the overflow control collapses it again.
+  if (!e.target.closest('.page-actions')) closeCardOverflows();
+
+  // The brand button now has child spans, so match the nearest button rather
+  // than the exact click target.
+  if (e.target.closest('#brandBtn')) {
     if (state.pages.length) {
       if (!confirm('Start over? Your current changes will be cleared from this browser tab.')) return;
     }
@@ -1631,9 +1949,21 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  if (e.target.id === 'undoBtn') undo();
-  if (e.target.id === 'redoBtn') redo();
-  if (e.target.id === 'exportBtn') exportPdf();
+  if (e.target.closest('#undoBtn')) undo();
+  if (e.target.closest('#redoBtn')) redo();
+  if (e.target.closest('#exportBtn')) exportPdf();
+});
+
+// Anything that escapes a try/catch would otherwise fail silently and leave the
+// user staring at a board that stopped responding. A toast at least says so.
+window.addEventListener('error', (e) => {
+  console.error('uncaught', e.error || e.message);
+  showToast('Something went wrong. Your pages are still here — try that again.');
+});
+
+window.addEventListener('unhandledrejection', (e) => {
+  console.error('unhandled rejection', e.reason);
+  showToast('Something went wrong. Your pages are still here — try that again.');
 });
 
 renderShell();

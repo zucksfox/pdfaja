@@ -3,7 +3,9 @@
 :root {
   --paper: #f5f2ea;
   --ink: #181715;
-  --muted: #77736b;
+  /* Darkened from #77736B: that only reached 4.22:1 on paper, below the 4.5:1
+     WCAG AA minimum. #6B675F measures 5.03:1 and stays visually recessive. */
+  --muted: #6b675f;
   --rule: #d8d2c7;
   --signal: #d85c3a;
   --white: #ffffff;
@@ -35,6 +37,14 @@ button, input {
 
 button {
   color: inherit;
+}
+
+/* One global focus ring so keyboard navigation is visible on every control.
+   Only :focus-visible, so a mouse click never draws it. Individual rules that
+   need a different offset (page cards, name input) override this later. */
+:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
 }
 
 .app-shell {
@@ -79,6 +89,10 @@ button {
   font-family: var(--serif);
   font-size: 17px;
   border-radius: 50%;
+}
+
+.brand-word {
+  font-size: 15px;
 }
 
 .topbar-center {
@@ -172,6 +186,14 @@ button {
   line-height: 1.7;
 }
 
+.trust-copy {
+  margin: 22px 0 0;
+  max-width: 42ch;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .dropzone {
   min-height: 380px;
   border: 1px dashed #aaa398;
@@ -209,7 +231,8 @@ button {
 
 .privacy-note {
   margin-top: 38px;
-  font: 500 9px/1.3 var(--mono);
+  /* Was 9px: too small for uppercase mono at this letter-spacing. */
+  font: 500 10px/1.4 var(--mono);
   letter-spacing: .1em;
   color: var(--muted);
 }
@@ -332,7 +355,7 @@ button {
 }
 
 .stat-label {
-  font: 500 9px/1.2 var(--mono);
+  font: 500 10px/1.3 var(--mono);
   letter-spacing: .14em;
   color: var(--muted);
   margin-top: 6px;
@@ -475,8 +498,9 @@ button {
 .board-hint {
   margin: 26px 0 0;
   color: var(--muted);
-  font: 400 9px/1.4 var(--mono);
-  letter-spacing: .08em;
+  /* Was 9px: too small for uppercase mono with letter-spacing. */
+  font: 400 11px/1.5 var(--mono);
+  letter-spacing: .06em;
 }
 
 .tool-toggle.is-active {
@@ -484,23 +508,38 @@ button {
   box-shadow: inset 0 -2px 0 var(--signal);
 }
 
-.blank-badge {
+/* Both badges are centred labels on the sheet; only the colour differs. */
+.blank-badge,
+.inserted-badge {
   position: absolute;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
   z-index: 9;
-  border: 1px solid var(--signal);
-  color: var(--signal);
   background: rgba(255, 255, 255, .92);
   padding: 3px 7px;
-  font: 500 8px/1 var(--mono);
-  letter-spacing: .14em;
+  font: 500 10px/1 var(--mono);
+  letter-spacing: .12em;
+}
+
+.blank-badge {
+  border: 1px solid var(--signal);
+  color: var(--signal);
 }
 
 .page-card.is-blank .page-preview {
   border-style: dashed;
   border-color: var(--signal);
+}
+
+.inserted-badge {
+  /* Muted, not Signal: an inserted blank is an expected state, not a warning. */
+  border: 1px solid var(--rule);
+  color: var(--muted);
+}
+
+.page-card.is-inserted .page-preview {
+  border-style: dashed;
 }
 
 .page-card {
@@ -509,6 +548,12 @@ button {
   outline: none;
   cursor: pointer;
   user-select: none;
+}
+
+.page-card:focus-visible {
+  /* The ring is drawn around the sheet below, not the whole card, so suppress
+     the global focus outline here to avoid a doubled ring. */
+  outline: none;
 }
 
 .page-card:focus-visible .page-preview {
@@ -533,7 +578,9 @@ button {
   overflow: hidden;
   display: flex;
   justify-content: center;
-  align-items: flex-start;
+  /* Centred vertically so landscape pages and 90deg rotations sit in the middle
+     of the sheet instead of hugging the top with dead space underneath. */
+  align-items: center;
   transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
 }
 
@@ -548,7 +595,7 @@ button {
   inset: 0;
   display: grid;
   place-items: center;
-  font: 400 9px var(--mono);
+  font: 400 10px var(--mono);
   letter-spacing: .08em;
   color: var(--muted);
   background: var(--white);
@@ -624,6 +671,12 @@ button {
   color: var(--signal);
 }
 
+/* Pointer devices have room for all five actions on hover, so the overflow
+   toggle is only needed on touch (see the coarse-pointer block below). */
+.actions-more {
+  display: none;
+}
+
 .page-actions button:last-child:hover {
   background: var(--signal);
   color: var(--white);
@@ -681,7 +734,8 @@ button {
   /* Clear the home indicator when the viewport extends under it. */
   padding-bottom: env(safe-area-inset-bottom, 0);
   color: var(--muted);
-  font: 400 9px/1 var(--mono);
+  /* Was 9px: the status bar carries live progress, so it has to be readable. */
+  font: 400 10px/1.4 var(--mono);
   letter-spacing: .05em;
   text-transform: uppercase;
 }
@@ -729,6 +783,9 @@ button {
 .large-preview.is-zoomed {
   place-items: start center;
   cursor: grab;
+  /* Pinch is handled in JS, so tell the browser not to claim the gesture while
+     still allowing one-finger panning of the zoomed page. */
+  touch-action: pan-x pan-y;
 }
 
 .large-preview canvas {
@@ -754,6 +811,7 @@ button {
 .zoom-label {
   min-width: 44px;
   text-align: center;
+  font-family: var(--mono);
   font-size: 11px;
   letter-spacing: .04em;
   color: var(--ink);
@@ -809,6 +867,16 @@ button {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
+    /* The scrollbar is hidden, so fade the right edge to signal that more
+       buttons exist off-screen. A mask keeps the paper background flat, which
+       the design system requires (no decorative gradients). */
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+  }
+  /* Once scrolled to the end there is nothing left to hint at, so drop the fade. */
+  .toolbar.is-scroll-end {
+    -webkit-mask-image: none;
+    mask-image: none;
   }
   .toolbar::-webkit-scrollbar { display: none; }
   .toolbar-group { flex: none; }
@@ -816,6 +884,7 @@ button {
 
   .upload-page { text-align: center; justify-items: center; }
   .lead { margin: 0 auto; }
+  .trust-copy { margin-left: auto; margin-right: auto; }
   .upload-copy h1 { font-size: 60px; }
   .privacy-note { text-align: center; }
 
@@ -836,6 +905,9 @@ button {
   .drop-symbol { font-size: 48px; margin-bottom: 16px; }
   .dropzone { min-height: 260px; }
   .top-actions .button { padding: 0 12px; }
+  /* Undo, redo and export all have to fit next to the brand, so drop the
+     wordmark and keep the mark as the reset affordance. */
+  .brand-word { display: none; }
 }
 
 /* Touch devices have no hover, so controls that reveal on hover must be shown
@@ -847,9 +919,31 @@ button {
     bottom: 8px;
   }
   .page-actions button {
-    width: 34px;
-    height: 34px;
+    /* 32px keeps four visible targets (rotate x2, more, remove) inside a
+       two-column card on a 360px screen: 4*32 + 3*3 gap = 137px. */
+    width: 32px;
+    height: 32px;
     font-size: 15px;
+  }
+  /* Show the overflow toggle and hide what it controls until it is tapped. */
+  .actions-more {
+    display: block;
+  }
+  .page-actions .is-overflow-action {
+    display: none;
+  }
+  /* Opening swaps the row rather than extending it: six buttons would wrap onto
+     a second line over the page, which is the problem this solves. Tapping ⋯
+     again brings the primary actions back. */
+  .page-card.is-actions-open .page-actions button:not(.is-overflow-action):not(.actions-more) {
+    display: none;
+  }
+  .page-card.is-actions-open .page-actions .is-overflow-action {
+    display: block;
+  }
+  .page-card.is-actions-open .actions-more {
+    border-color: var(--signal);
+    color: var(--signal);
   }
   .select-toggle {
     width: 30px;
